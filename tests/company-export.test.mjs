@@ -92,6 +92,30 @@ test("Архивы читаются, источники не исключают 
   await reader.close()
 })
 
+test("Выгрузка ВК запрашивает только ВКонтакте и сообщает о компаниях без ссылок", async t => {
+  const calls = []
+  t.mock.method(globalThis, "fetch", async (_endpoint, options) => {
+    calls.push(JSON.parse(options.body))
+    const form = new FormData()
+    form.set("snapshot", new Blob(["<h1>Снимок</h1>"], { type: "text/html" }), "snapshot.html")
+    form.set("text", "Данные ВКонтакте")
+    return new Response(form)
+  })
+  const results = []
+  await downloadGroups([
+    company(1, { vk: "vk.com/clubtest", yandex_url: "yandex.ru/maps/org/10/", website: "example.com" }),
+    company(2, { website: "example.org" }),
+  ], "https://local.invalid", () => {}, result => results.push(result), undefined, "vk")
+  assert.deepEqual(calls, [{ source: "vk", url: "https://vk.ru/clubtest" }])
+  assert.deepEqual([results[0].count, results[0].total], [1, 2])
+  assert.match(results[0].issues[0], /нет ссылок на ВКонтакте/)
+  const reader = new ZipReader(new BlobReader(results[0].blob))
+  const files = await reader.getEntries()
+  assert.equal(files.length, 2)
+  assert.ok(files.some(file => file.filename.endsWith("-vk.html")))
+  await reader.close()
+})
+
 test("Общий адрес парсера: IPv4 по умолчанию, старые localhost-адреса, HTTPS и префиксы прокси", () => {
   assert.equal(PARSER_ADDRESS_KEY, "parser-address")
   assert.equal(DEFAULT_PARSER_ADDRESS, "http://127.0.0.1:3000/search")

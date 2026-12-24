@@ -159,7 +159,7 @@ async function collect(endpoint: string, links: ExportLink[], save: (path: strin
 
 export async function downloadGroups(
   companies: Company[], endpoint: string, progress: (value: string) => void, receive: (result: Download) => void,
-  only?: ExportLink,
+  only?: ExportLink, mode: "all" | "vk" = "all",
 ) {
   const groups = exportGroups(companies)
   const zip = await import("@zip.js/zip.js")
@@ -174,11 +174,12 @@ export async function downloadGroups(
         const label = group + " · компания " + (j + 1) + "/" + total
         let finished = 0
         progress(label)
-        const rows = await collect(endpoint, only ? [only] : links, async (path, data) => {
+        const selectedLinks = only ? [only] : mode === "vk" ? links.filter(link => link.source === "vk") : links
+        const rows = await collect(endpoint, selectedLinks, async (path, data) => {
           writer ??= new zip.ZipWriter(new zip.BlobWriter("application/zip"), { level: 0, useWebWorkers: false })
           await writer.add(folder + "/" + path, new zip.BlobReader(data))
-        }, () => progress(label + " · источники " + (++finished) + "/" + (only ? 1 : links.length)))
-        if (!rows.length) issues.push(companyLabel(company) + ": нет ссылок на карты, VK или сайт.")
+        }, () => progress(label + " · источники " + (++finished) + "/" + selectedLinks.length))
+        if (!rows.length) issues.push(companyLabel(company) + (mode === "vk" ? ": нет ссылок на ВКонтакте." : ": нет ссылок на карты, VK или сайт."))
         for (const { link, issue } of rows) if (issue) issues.push(companyLabel(company) + " · " + link.name + ": " + issue)
         if (!rows.some(row => row.saved)) continue
         await writer!.add(folder + "/Отчёт.html", new zip.TextReader(report(company, rows)))

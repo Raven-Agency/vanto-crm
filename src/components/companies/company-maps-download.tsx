@@ -1,7 +1,7 @@
 "use client"
 
 import { useRef, useState } from "react"
-import { Download, Loader2 } from "lucide-react"
+import { ChevronDown, Download, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -68,7 +68,7 @@ function useDownload() {
   const [progress, setProgress] = useState("")
   const running = useRef(false)
 
-  async function download(companies: Company[], single?: ExportLink) {
+  async function download(companies: Company[], single?: ExportLink, mode: "all" | "vk" = "all") {
     if (running.current || !companies.length) return
     const oldHtml = single && single.source !== "website" ? single : undefined
     const endpoint = parserEndpoint(address, oldHtml ? "export-card" : "export-source")
@@ -94,7 +94,7 @@ function useDownload() {
           const url = blob ? URL.createObjectURL(blob) : undefined
           ready.push({ filename, count, total, issues, url })
           if (url) save(filename, url)
-        }, single)
+        }, single, mode)
       }
     } catch (error) {
       showCannotDownload(companies, failure(error))
@@ -131,11 +131,16 @@ export function CompanyMapsDownload({ company }: { company: Company }) {
 export function BulkCompanyMapsDownload({ companies }: { companies: Company[] }) {
   const { download, progress } = useDownload()
   return (
-    <Button size="sm" variant="outline" className="bg-card" disabled={Boolean(progress)}
-      title="Отдельный ZIP для каждой ниши и города: карты, ВКонтакте и сайты"
-      onClick={() => void download(companies)}>
-      {progress ? <Loader2 className="animate-spin" /> : <Download />}
-      {progress || "Скачать данные"}
-    </Button>
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button size="sm" variant="outline" className="bg-card" disabled={Boolean(progress)} />}>
+        {progress ? <Loader2 className="animate-spin" /> : <Download />}
+        {progress || "Скачать данные"}
+        {!progress && <ChevronDown />}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent>
+        <DropdownMenuItem onClick={() => void download(companies)}>Все данные</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => void download(companies, undefined, "vk")}>ВК</DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
