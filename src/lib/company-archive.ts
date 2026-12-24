@@ -111,50 +111,58 @@ export function failure(error: unknown) {
   return error instanceof Error ? error.message : "Не удалось получить данные."
 }
 
-// One browser tab per family (VK and maps have independent budgets), two static
-// website requests. Only the URL and provider cross the local parser boundary.
-async function collect(endpoint: string, links: ExportLink[], save: (path: string, data: Blob) => Promise<void>, advance: () => void) {
-  const rows: Result[] = links.map(link => ({ link, issue: link.error }))
-  const websites = rows.filter(r => r.link.source === "website")
-  const maps = rows.filter(r => !["website", "vk"].includes(r.link.source))
-  const vk = rows.filter(r => r.link.source === "vk")
-  async function lane(queue: Result[]) {
-    for (let row = queue.shift(); row; row = queue.shift()) {
-      try {
-        if (row.issue) continue
-        const response = await fetchSource(endpoint, row.link)
-        if (!response.headers.get("content-type")?.startsWith("multipart/form-data")) {
-          throw new Error("Неизвестный формат ответа. Обновите локальный парсер.")
-        }
-        const form = await response.formData()
-        const snapshot = form.get("snapshot"), original = form.get("original")
-        if (!(snapshot instanceof Blob) || !snapshot.size || !/^text\/html(?:;|$)/i.test(snapshot.type)) {
-          throw new Error("Парсер не вернул снимок HTML.")
-        }
-        const website = row.link.source === "website"
-        const pack = website ? websitePackage(form) : null
-        const text = await sourceText(form, snapshot, website, pack)
-        const stem = String(rows.indexOf(row) + 1).padStart(2, "0") + "-" + row.link.source
-        const path = pack ? stem + "/index.html" : stem + ".html"
-        const raw = original instanceof Blob && original.size ? stem + ".raw.html.txt" : undefined
-        await save(path, snapshot)
-        row.saved = { path, text, resolved: String(form.get("resolved") || "") }
-        row.issue = String(form.get("warning") || "") || undefined
-        if (raw && original instanceof Blob) {
-          await save(raw, original)
-          row.saved.raw = raw
-        } else if (pack) {
-          for (const asset of pack.assets) await save(stem + "/" + asset.path, asset.data)
-        } else if (website) row.issue = "Не получен исходный HTML."
-      } catch (error) {
-        row.issue = failure(error)
-      } finally {
-        advance()
-      }
+const LANE_LIMITS: Record<ExportLink["source"], number> = {
+  yandex: 1,
+  "2gis": 1,
+  google: 1,
+  vk: 2,
+  website: 4,
+}
+
+type CompanyJob = {
+  folder: string
+  company: Company
+  rows: Result[]
+}
+
+type SourceTask = {
+  job: CompanyJob
+  row: Result
+  index: number
+}
+
+async function fetchTask(
+  endpoint: string,
+  task: SourceTask,
+  enqueueWrite: (path: string, data: Blob) => Promise<void>,
+) {
+  const { row, index } = task
+  try {
+    if (row.issue) return
+    const response = await fetchSource(endpoint, row.link)
+    if (!response.headers.get("content-type")?.startsWith("multipart/form-data")) {
+      throw new Error("Неизвестный формат ответа. Обновите локальный парсер.")
     }
+    const form = await response.formData()
+    const snapshot = form.get("snapshot"), original = form.get("original")
+    if (!(snapshot instanceof Blob) || !snapshot.size || !/^text\/html(?:;|$)/i.test(snapshot.type)) {
+      throw new Error("Парсер не вернул снимок HTML.")
+    }
+    const website = row.link.source === "website"
+    const pack = website ? websitePackage(form) : null
+    const text = await sourceText(form, snapshot, website, pack)
+    const stem = String(index + 1).padStart(2, "0") + "-" + row.link.source
+    const path = pack ? stem + "/index.html" : stem + ".html"
+    const raw = original instanceof Blob && original.size ? stem + ".raw.html.txt" : undefined
+    const files: { path: string; data: Blob }[] = [{ path, data: snapshot }]
+    if (raw && original instanceof Blob) files.push({ path: raw, data: original })
+    else if (pack) for (const asset of pack.assets) files.push({ path: stem + "/" + asset.path, data: asset.data })
+    for (const file of files) await enqueueWrite(task.job.folder + "/" + file.path, file.data)
+    row.saved = { path, text, resolved: String(form.get("resolved") || ""), ...(raw ? { raw } : {}) }
+    row.issue = String(form.get("warning") || "") || (!raw && !pack && website ? "Не получен исходный HTML." : undefined)
+  } catch (error) {
+    row.issue = failure(error)
   }
-  await Promise.all([lane(maps), lane(vk), lane(websites), lane(websites)])
-  return rows
 }
 
 export async function downloadGroups(
@@ -168,21 +176,64 @@ export async function downloadGroups(
     const group = "Группа " + (i + 1) + "/" + groups.length
     const total = entries.length
     let writer: import("@zip.js/zip.js").ZipWriter<Blob> | undefined
+    let writeTail = Promise.resolve()
+    const enqueueWrite = (path: string, data: Blob) => {
+      const next = writeTail.then(async () => {
+        writer ??= new zip.ZipWriter(new zip.BlobWriter("application/zip"), { level: 0, useWebWorkers: false })
+        await writer.add(path, new zip.BlobReader(data))
+      })
+      writeTail = next.catch(() => undefined)
+      return next
+    }
     let count = 0
     try {
-      for (const [j, { folder, company, links }] of entries.entries()) {
-        const label = group + " · компания " + (j + 1) + "/" + total
-        let finished = 0
-        progress(label)
+      const jobs: CompanyJob[] = entries.map(({ folder, company, links }) => {
         const selectedLinks = only ? [only] : mode === "vk" ? links.filter(link => link.source === "vk") : links
-        const rows = await collect(endpoint, selectedLinks, async (path, data) => {
-          writer ??= new zip.ZipWriter(new zip.BlobWriter("application/zip"), { level: 0, useWebWorkers: false })
-          await writer.add(folder + "/" + path, new zip.BlobReader(data))
-        }, () => progress(label + " · источники " + (++finished) + "/" + selectedLinks.length))
-        if (!rows.length) issues.push(companyLabel(company) + (mode === "vk" ? ": нет ссылок на ВКонтакте." : ": нет ссылок на карты, VK или сайт."))
-        for (const { link, issue } of rows) if (issue) issues.push(companyLabel(company) + " · " + link.name + ": " + issue)
-        if (!rows.some(row => row.saved)) continue
-        await writer!.add(folder + "/Отчёт.html", new zip.TextReader(report(company, rows)))
+        return {
+          folder,
+          company,
+          rows: selectedLinks.map(link => ({ link, issue: link.error })),
+        }
+      })
+
+      const queues: Record<ExportLink["source"], SourceTask[]> = {
+        yandex: [],
+        "2gis": [],
+        google: [],
+        vk: [],
+        website: [],
+      }
+      let totalTasks = 0
+      for (const job of jobs) {
+        for (const [index, row] of job.rows.entries()) {
+          queues[row.link.source].push({ job, row, index })
+          totalTasks++
+        }
+      }
+
+      let finished = 0
+      if (totalTasks > 0) progress(group + " · источники 0/" + totalTasks)
+      else progress(group)
+
+      const runLane = async (queue: SourceTask[]) => {
+        for (let task = queue.shift(); task; task = queue.shift()) {
+          await fetchTask(endpoint, task, enqueueWrite)
+          progress(group + " · источники " + (++finished) + "/" + totalTasks)
+        }
+      }
+
+      const workers = (Object.keys(LANE_LIMITS) as ExportLink["source"][]).flatMap(source => {
+        const queue = queues[source]
+        const workerCount = Math.min(LANE_LIMITS[source], queue.length)
+        return Array.from({ length: workerCount }, () => runLane(queue))
+      })
+      await Promise.all(workers)
+
+      for (const job of jobs) {
+        if (!job.rows.length) issues.push(companyLabel(job.company) + (mode === "vk" ? ": нет ссылок на ВКонтакте." : ": нет ссылок на карты, VK или сайт."))
+        for (const { link, issue } of job.rows) if (issue) issues.push(companyLabel(job.company) + " · " + link.name + ": " + issue)
+        if (!job.rows.some(row => row.saved)) continue
+        await writer!.add(job.folder + "/Отчёт.html", new zip.TextReader(report(job.company, job.rows)))
         count++
       }
       if (!count || !writer) {
