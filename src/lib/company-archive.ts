@@ -4,7 +4,7 @@ import { exportGroups, type ExportLink } from "./company-export"
 type Result = {
   link: ExportLink
   issue?: string
-  saved?: { path: string; raw?: string; text: string; resolved: string }
+  saved?: boolean
 }
 
 export const companyLabel = (company: Company) => String(company.number) + " — " + company.name
@@ -13,31 +13,6 @@ export type Download = { filename: string; count: number; total: number; issues:
 
 const html = (value: string) => value.replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
-
-function report(company: Company, results: Result[]) {
-  const name = html(company.name)
-  const sections = results.map(({ link, saved, issue }) => {
-    const status = !saved ? "Ошибка" : issue ? "Частично" : "Получено"
-    const destination = saved?.resolved && saved.resolved !== link.href ? " → " + saved.resolved : ""
-    const snapshot = saved ? '<p><a href="' + saved.path + '">Снимок HTML</a>' +
-      (saved.raw ? ' · <a href="' + saved.raw + '">Исходный HTML (текст)</a>' : "") + "</p>" : ""
-    return '<section><h2>' + html(link.name) + '</h2><strong>' + status + "</strong><p>" +
-      html(link.href + destination) + "</p>" + (issue ? '<p class="issue">' + html(issue) + "</p>" : "") +
-      snapshot + (saved ? "<pre>" + html(saved.text) + "</pre>" : "") + "</section>"
-  })
-  return '<!doctype html><html lang="ru"><head><meta charset="utf-8">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
-    '<meta name="viewport" content="width=device-width, initial-scale=1"><title>' + name + '</title><style>' +
-    'body{font:16px/1.55 system-ui,sans-serif;max-width:860px;margin:auto;padding:20px;color:#19283b;background:#f3f6fa;overflow-wrap:anywhere}' +
-    'section{padding:20px;background:white;border-radius:12px;margin:16px 0}h2{margin:0}pre{white-space:pre-wrap;font:inherit}' +
-    'a{color:#1454a5}.issue{color:#904200}</style></head><body><main><h1>' + name + "</h1><p>CRM №" +
-    html(String(company.number)) + " · " + html(company.niche?.trim() || "Без ниши") + " · " +
-    html(company.city?.trim() || "Без города") + "</p><p>Выгрузка: " + new Date().toISOString() + " · Получено источников: " +
-    results.filter(r => r.saved).length + " из " + results.length + "</p>" +
-    (results.some(r => r.link.source === "website") ?
-      "<p>Ниже — извлечённые сведения и ссылки на сохранённые снимки. Интерактивность сайтов офлайн отключена.</p>" : "") +
-    (sections.join("") || '<p class="issue">В CRM нет ссылок на карты, VK или сайт.</p>') + "</main></body></html>"
-}
 
 const connection = "Нет связи с парсером. Проверьте запуск, адрес в «Настройки → Подключения» и разрешение локальной сети для CRM."
 
@@ -84,7 +59,7 @@ async function sourceText(form: FormData, snapshot: Blob, website: boolean, pack
       throw new Error("В HTML сайта нет данных компании (только заголовок или оболочка страницы).")
     }
   }
-  return field.trim()
+  return field
 }
 
 export async function fetchSource(endpoint: string, link: ExportLink) {
@@ -138,14 +113,15 @@ async function collect(endpoint: string, links: ExportLink[], save: (path: strin
         const path = pack ? stem + "/index.html" : stem + ".html"
         const raw = original instanceof Blob && original.size ? stem + ".raw.html.txt" : undefined
         await save(path, snapshot)
-        row.saved = { path, text, resolved: String(form.get("resolved") || "") }
+        row.saved = true
         row.issue = String(form.get("warning") || "") || undefined
+        if (text.trim()) await save(stem + ".txt", new Blob([text], { type: "text/plain;charset=utf-8" }))
         if (raw && original instanceof Blob) {
           await save(raw, original)
-          row.saved.raw = raw
-        } else if (pack) {
+        }
+        if (pack) {
           for (const asset of pack.assets) await save(stem + "/" + asset.path, asset.data)
-        } else if (website) row.issue = "Не получен исходный HTML."
+        } else if (website && !raw) row.issue = "Не получен исходный HTML."
       } catch (error) {
         row.issue = failure(error)
       } finally {
@@ -182,7 +158,6 @@ export async function downloadGroups(
         if (!rows.length) issues.push(companyLabel(company) + (mode === "vk" ? ": нет ссылок на ВКонтакте." : ": нет ссылок на карты, VK или сайт."))
         for (const { link, issue } of rows) if (issue) issues.push(companyLabel(company) + " · " + link.name + ": " + issue)
         if (!rows.some(row => row.saved)) continue
-        await writer!.add(folder + "/Отчёт.html", new zip.TextReader(report(company, rows)))
         count++
       }
       if (!count || !writer) {

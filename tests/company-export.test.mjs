@@ -80,15 +80,12 @@ test("Архивы читаются, источники не исключают 
   assert.deepEqual([detail.count, detail.total], [1, 2])
   const reader = new ZipReader(new BlobReader(detail.blob))
   const files = await reader.getEntries()
-  assert.equal(files.filter(e => e.filename.endsWith("/Отчёт.html")).length, 1)
+  assert.equal(files.filter(e => e.filename.endsWith("/Отчёт.html")).length, 0)
   assert.equal(files.filter(e => e.filename.endsWith(".raw.html.txt")).length, 2)
   assert.ok(files.every(e => e.filename.split("/").length === 2))
-  const text = await files.find(e => e.filename.startsWith("1 ") && e.filename.endsWith("Отчёт.html")).getData(new TextWriter())
-  for (const label of ["alpha.example", "beta.example", "Яндекс Карты", "ВКонтакте", "Нет доступа", "время ожидания", "4 из 7"]) {
-    assert.ok(text.includes(label), label)
-  }
-  assert.doesNotMatch(text, /<script>/)
-  assert.doesNotMatch(text, /file:\/\//)
+  const text = await files.find(e => e.filename.endsWith("-vk.txt")).getData(new TextWriter())
+  assert.equal(text, "vk https://vk.ru/clubtest<script>alert(1)</script>")
+  assert.equal(files.length, 10)
   await reader.close()
 })
 
@@ -113,6 +110,7 @@ test("Выгрузка ВК запрашивает только ВКонтакт
   const files = await reader.getEntries()
   assert.equal(files.length, 2)
   assert.ok(files.some(file => file.filename.endsWith("-vk.html")))
+  assert.ok(files.some(file => file.filename.endsWith("-vk.txt")))
   await reader.close()
 })
 
@@ -175,10 +173,9 @@ test("Не создаёт пустые папки, смешанная групп
   const files = await reader.getEntries()
   assert.equal(files.length, 3)
   assert.ok(files.every(e => e.filename.startsWith("101 — Мастерская/")))
-  const report = await files.find(e => e.filename.endsWith("/Отчёт.html")).getData(new TextWriter())
-  assert.match(report, /mail@example\.invalid/)
-  assert.match(report, /Нет доступа/)
-  assert.doesNotMatch(report, /103 —|102 —/)
+  const text = await files.find(e => e.filename.endsWith("-website.txt")).getData(new TextWriter())
+  assert.equal(text, "Профиль компании\r\nmail@example.invalid")
+  assert.ok(files.every(e => !e.filename.endsWith("/Отчёт.html")))
   await reader.close()
   assert.equal(calls.length, 7)
   const empty = []
@@ -214,9 +211,8 @@ test("Два сайта: каждый настоящий HTML и бинарны�
       assert.ok(all.includes("18 — Мастерская/"+root+"/"+file))
     }
   }
-  const meta=await files.find(f=>f.filename.endsWith("/Отчёт.html")).getData(new TextWriter())
-  assert.match(meta,/href="01-website\/index.html"/)
-  assert.match(meta,/href="02-website\/index.html"/)
+  assert.ok(all.includes("18 — Мастерская/01-website.txt"))
+  assert.ok(all.every(f=>!f.endsWith("/Отчёт.html")))
   assert.ok(all.every(f=>!f.endsWith(".raw.html.txt")))
   await reader.close()
 })
