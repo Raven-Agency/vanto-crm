@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { ZipReader, BlobReader, TextWriter } from "@zip.js/zip.js"
 import { exportGroups, companyExportLinks } from "../.next/export-tests/company-export.js"
 import { parserEndpoint, PARSER_ADDRESS_KEY, DEFAULT_PARSER_ADDRESS } from "../.next/export-tests/parser-endpoint.js"
-import { downloadGroups } from "../.next/export-tests/company-archive.js"
+import { downloadGroups, fetchSource } from "../.next/export-tests/company-archive.js"
 
 function company(number, overrides = {}) {
   return { id: "org-" + number, number, name: "Мастерская", niche: "Детейлинг", city: "Казань", ...overrides }
@@ -112,6 +112,54 @@ test("Выгрузка ВК запрашивает только ВКонтакт
   assert.ok(files.some(file => file.filename.endsWith("-vk.html")))
   assert.ok(files.some(file => file.filename.endsWith("-vk.txt")))
   await reader.close()
+})
+
+test("Массовая выгрузка параллельно обрабатывает компании с ограничением по источнику", async t => {
+  const active = new Map()
+  const peak = new Map()
+  let total = 0
+  let maxTotal = 0
+  t.mock.method(globalThis, "fetch", async (_endpoint, options) => {
+    const { source } = JSON.parse(options.body)
+    active.set(source, (active.get(source) || 0) + 1)
+    peak.set(source, Math.max(peak.get(source) || 0, active.get(source)))
+    maxTotal = Math.max(maxTotal, ++total)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    total--
+    active.set(source, active.get(source) - 1)
+    const form = new FormData()
+    form.set("snapshot", new Blob(["<h1>Данные</h1>"], { type: "text/html" }), "snapshot.html")
+    form.set("text", "Данные компании")
+    return new Response(form)
+  })
+  const results = []
+  await downloadGroups(Array.from({ length: 5 }, (_, i) => company(i + 1, {
+    vk: "vk.com/club" + i, yandex_url: "yandex.ru/maps/org/" + (i + 1) + "/",
+    gis_url: "2gis.ru/kazan/firm/" + (i + 1),
+  })), "https://local.invalid", () => {}, result => results.push(result))
+  assert.equal(peak.get("vk"), 2)
+  assert.equal(peak.get("yandex"), 2)
+  assert.equal(peak.get("2gis"), 2)
+  assert.equal(maxTotal, 6)
+  assert.equal(results[0].count, 5)
+  assert.equal(results[0].issues.length, 0)
+  const reader = new ZipReader(new BlobReader(results[0].blob))
+  const files = await reader.getEntries()
+  assert.equal(files.length, 30)
+  await reader.close()
+})
+
+test("Занятый слот и временная ошибка парсера не прерывают выгрузку", async t => {
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++
+    if (calls === 1) return Response.json({ error: "Слот занят" }, { status: 409 })
+    if (calls === 2) return Response.json({ error: "Временный сбой" }, { status: 502 })
+    return new Response("Данные")
+  })
+  const response = await fetchSource("https://local.invalid", { source: "vk", name: "ВКонтакте", href: "https://vk.ru/club1" })
+  assert.equal(await response.text(), "Данные")
+  assert.equal(calls, 3)
 })
 
 test("Общий адрес парсера: IPv4 по умолчанию, старые localhost-адреса, HTTPS и префиксы прокси", () => {

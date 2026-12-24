@@ -3,6 +3,8 @@ import { exportGroups, type ExportLink } from "./company-export"
 
 type Result = {
   link: ExportLink
+  folder: string
+  stem: string
   issue?: string
   saved?: boolean
 }
@@ -64,7 +66,7 @@ async function sourceText(form: FormData, snapshot: Blob, website: boolean, pack
 
 export async function fetchSource(endpoint: string, link: ExportLink) {
   const time = link.source === "vk" ? 315_000 : link.source === "website" ? 68_000 : 100_000
-  const response = await fetch(endpoint, {
+  const request = () => fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ source: link.source, url: link.href }),
@@ -72,6 +74,17 @@ export async function fetchSource(endpoint: string, link: ExportLink) {
     redirect: "error",
     signal: AbortSignal.timeout(time),
   })
+  const waitUntil = Date.now() + 315_000
+  let retried = false
+  let response = await request()
+  // Older parser versions have fewer export slots. Wait for a free slot.
+  while (response.status === 409 && Date.now() < waitUntil || !retried && [502, 503, 504].includes(response.status)) {
+    const busy = response.status === 409
+    if (!busy) retried = true
+    await response.body?.cancel()
+    await new Promise(resolve => setTimeout(resolve, busy ? 2000 : 1000))
+    response = await request()
+  }
   if (response.status === 404) throw new Error("Обновите локальный парсер и проверьте его адрес.")
   if (!response.ok) {
     const result = await response.json().catch(() => null)
@@ -86,51 +99,61 @@ export function failure(error: unknown) {
   return error instanceof Error ? error.message : "Не удалось получить данные."
 }
 
-// One browser tab per family (VK and maps have independent budgets), two static
-// website requests. Only the URL and provider cross the local parser boundary.
-async function collect(endpoint: string, links: ExportLink[], save: (path: string, data: Blob) => Promise<void>, advance: () => void) {
-  const rows: Result[] = links.map(link => ({ link, issue: link.error }))
-  const websites = rows.filter(r => r.link.source === "website")
-  const maps = rows.filter(r => !["website", "vk"].includes(r.link.source))
-  const vk = rows.filter(r => r.link.source === "vk")
-  async function lane(queue: Result[]) {
-    for (let row = queue.shift(); row; row = queue.shift()) {
-      try {
-        if (row.issue) continue
-        const response = await fetchSource(endpoint, row.link)
-        if (!response.headers.get("content-type")?.startsWith("multipart/form-data")) {
-          throw new Error("Неизвестный формат ответа. Обновите локальный парсер.")
-        }
-        const form = await response.formData()
-        const snapshot = form.get("snapshot"), original = form.get("original")
-        if (!(snapshot instanceof Blob) || !snapshot.size || !/^text\/html(?:;|$)/i.test(snapshot.type)) {
-          throw new Error("Парсер не вернул снимок HTML.")
-        }
-        const website = row.link.source === "website"
-        const pack = website ? websitePackage(form) : null
-        const text = await sourceText(form, snapshot, website, pack)
-        const stem = String(rows.indexOf(row) + 1).padStart(2, "0") + "-" + row.link.source
-        const path = pack ? stem + "/index.html" : stem + ".html"
-        const raw = original instanceof Blob && original.size ? stem + ".raw.html.txt" : undefined
-        await save(path, snapshot)
-        row.saved = true
-        row.issue = String(form.get("warning") || "") || undefined
-        if (text.trim()) await save(stem + ".txt", new Blob([text], { type: "text/plain;charset=utf-8" }))
-        if (raw && original instanceof Blob) {
-          await save(raw, original)
-        }
-        if (pack) {
-          for (const asset of pack.assets) await save(stem + "/" + asset.path, asset.data)
-        } else if (website && !raw) row.issue = "Не получен исходный HTML."
-      } catch (error) {
-        row.issue = failure(error)
-      } finally {
-        advance()
+const limits = { yandex: 2, "2gis": 2, google: 2, vk: 2, website: 4 }
+
+async function collect(endpoint: string, rows: Result[], save: (path: string, data: Blob) => Promise<void>, advance: () => void) {
+  async function run(row: Result) {
+    try {
+      if (row.issue) return
+      const response = await fetchSource(endpoint, row.link)
+      if (!response.headers.get("content-type")?.startsWith("multipart/form-data")) {
+        throw new Error("Неизвестный формат ответа. Обновите локальный парсер.")
       }
+      const form = await response.formData()
+      const snapshot = form.get("snapshot"), original = form.get("original")
+      if (!(snapshot instanceof Blob) || !snapshot.size || !/^text\/html(?:;|$)/i.test(snapshot.type)) {
+        throw new Error("Парсер не вернул снимок HTML.")
+      }
+      const website = row.link.source === "website"
+      const pack = website ? websitePackage(form) : null
+      const text = await sourceText(form, snapshot, website, pack)
+      const stem = row.folder + "/" + row.stem
+      const path = pack ? stem + "/index.html" : stem + ".html"
+      const raw = original instanceof Blob && original.size ? stem + ".raw.html.txt" : undefined
+      await save(path, snapshot)
+      row.saved = true
+      row.issue = String(form.get("warning") || "") || undefined
+      if (text.trim()) await save(stem + ".txt", new Blob([text], { type: "text/plain;charset=utf-8" }))
+      if (raw && original instanceof Blob) {
+        await save(raw, original)
+      }
+      if (pack) {
+        for (const asset of pack.assets) await save(stem + "/" + asset.path, asset.data)
+      } else if (website && !raw) row.issue = "Не получен исходный HTML."
+    } catch (error) {
+      row.issue = failure(error)
+    } finally {
+      advance()
     }
   }
-  await Promise.all([lane(maps), lane(vk), lane(websites), lane(websites)])
-  return rows
+  const pending = [...rows]
+  const active = new Map<ExportLink["source"], number>()
+  const running = new Set<Promise<void>>()
+  while (pending.length || running.size) {
+    while (running.size < 6) {
+      const index = pending.findIndex(({ link }) => (active.get(link.source) ?? 0) < limits[link.source])
+      if (index < 0) break
+      const [row] = pending.splice(index, 1)
+      const source = row.link.source
+      active.set(source, (active.get(source) ?? 0) + 1)
+      const task = run(row).finally(() => {
+        active.set(source, (active.get(source) ?? 1) - 1)
+        running.delete(task)
+      })
+      running.add(task)
+    }
+    if (running.size) await Promise.race(running)
+  }
 }
 
 export async function downloadGroups(
@@ -146,15 +169,22 @@ export async function downloadGroups(
     let writer: import("@zip.js/zip.js").ZipWriter<Blob> | undefined
     let count = 0
     try {
-      for (const [j, { folder, company, links }] of entries.entries()) {
-        const label = group + " · компания " + (j + 1) + "/" + total
-        let finished = 0
-        progress(label)
+      const jobs = entries.map(({ folder, company, links }) => {
         const selectedLinks = only ? [only] : mode === "vk" ? links.filter(link => link.source === "vk") : links
-        const rows = await collect(endpoint, selectedLinks, async (path, data) => {
-          writer ??= new zip.ZipWriter(new zip.BlobWriter("application/zip"), { level: 0, useWebWorkers: false })
-          await writer.add(folder + "/" + path, new zip.BlobReader(data))
-        }, () => progress(label + " · источники " + (++finished) + "/" + selectedLinks.length))
+        const rows: Result[] = selectedLinks.map((link, index) => ({
+          link, folder, issue: link.error, stem: String(index + 1).padStart(2, "0") + "-" + link.source,
+        }))
+        return { company, rows }
+      })
+      const rows = jobs.flatMap(job => job.rows)
+      let finished = 0
+      const showProgress = () => progress(group + " · источники " + finished + "/" + rows.length)
+      showProgress()
+      await collect(endpoint, rows, async (path, data) => {
+        writer ??= new zip.ZipWriter(new zip.BlobWriter("application/zip"), { level: 0, useWebWorkers: false })
+        await writer.add(path, new zip.BlobReader(data))
+      }, () => { finished++; showProgress() })
+      for (const { company, rows } of jobs) {
         if (!rows.length) issues.push(companyLabel(company) + (mode === "vk" ? ": нет ссылок на ВКонтакте." : ": нет ссылок на карты, VK или сайт."))
         for (const { link, issue } of rows) if (issue) issues.push(companyLabel(company) + " · " + link.name + ": " + issue)
         if (!rows.some(row => row.saved)) continue
